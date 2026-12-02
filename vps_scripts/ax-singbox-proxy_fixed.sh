@@ -13,7 +13,7 @@
 #   http://www.gstatic.com/generate_204                      — 连通性检测端点 (HTTP, 免 TLS 干扰)
 #   https://ip.sb / https://ipinfo.io/ip                     — 公网 IP 查询
 
-SCRIPT_VERSION="0.9.16"
+SCRIPT_VERSION="0.9.17"
 
 # 启用严格模式 (未定义变量/管道中间错误会报错)
 # 不启用 -e: 脚本为交互式, 大量 cmd1; cmd2 与 if ! cmd 模式
@@ -362,7 +362,7 @@ read -r -d '' SINGBOX_WARP_WIREGUARD_ENDPOINT <<'EOM'
         "peers": [
             {
                 "address": "__WARP_PEER_ADDRESS__",
-                "port": 2408,
+                "port": __WARP_PEER_PORT__,
                 "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
                 "allowed_ips": ["0.0.0.0/0", "::/0"],
                 "persistent_keepalive_interval": 15,
@@ -1081,6 +1081,61 @@ collect_kcptun_params() {
 
 
 # -----------------------------------------------------------------------------
+# WARP 端点池 (Cloudflare 公开 anycast 段, UDP 2408)
+# 出口 IP 由「连接的端点」和「账户 key」共同决定; 只换 key 不换端点会反复命中同一批 IP
+# -----------------------------------------------------------------------------
+WARP_ENDPOINT_POOL=()
+for _warp_seg in 162.159.192 162.159.193 162.159.195 188.114.96 188.114.97 188.114.98 188.114.99; do
+    for _warp_host in 1 2 3 4; do
+        WARP_ENDPOINT_POOL+=("${_warp_seg}.${_warp_host} 2408")
+    done
+done
+unset _warp_seg _warp_host
+# 当前选中的端点缓存 (空表示尚未测速)
+WARP_PEER_ADDR=""
+WARP_PEER_PORT=""
+
+# -----------------------------------------------------------------------------
+# 端点测速: 在 VPS 本机并发 ICMP ping 端点池, 按平均延迟升序输出 "延迟 IP 端口"
+# -----------------------------------------------------------------------------
+rank_warp_endpoints() {
+    local tmpd ep ip port i=0 lat
+    tmpd=$(umask 077 && mktemp -d) || return 1
+    for ep in "${WARP_ENDPOINT_POOL[@]}"; do
+        i=$((i + 1))
+        ip=${ep% *}; port=${ep#* }
+        (
+            lat=$(ping -c 2 -W 1 -i 0.2 -n "$ip" 2>/dev/null | \
+                awk -F'/' '/rtt|round-trip/ {print $5; exit}')
+            [[ -n "$lat" ]] && printf '%s %s %s\n' "$lat" "$ip" "$port" > "$tmpd/$i"
+        ) &
+    done
+    wait
+    cat "$tmpd"/* 2>/dev/null | sort -n
+    rm -rf "$tmpd"
+}
+
+# -----------------------------------------------------------------------------
+# 选择延迟最低的端点; 结果缓存到 WARP_PEER_ADDR/WARP_PEER_PORT
+# 传 --refresh 强制重新测速
+# -----------------------------------------------------------------------------
+select_warp_endpoint() {
+    local refresh=${1:-} best lat
+    if [[ "$refresh" != "--refresh" && -n "$WARP_PEER_ADDR" && -n "$WARP_PEER_PORT" ]]; then
+        return 0
+    fi
+    best=$(rank_warp_endpoints | head -n1)
+    if [[ -z "$best" ]]; then
+        WARP_PEER_ADDR="engage.cloudflareclient.com"
+        WARP_PEER_PORT=2408
+        yellow "端点池测速无可用结果, 回退默认端点 engage.cloudflareclient.com:2408" >&2
+        return 0
+    fi
+    read -r lat WARP_PEER_ADDR WARP_PEER_PORT <<< "$best"
+    green "端点优选: ${WARP_PEER_ADDR}:${WARP_PEER_PORT} (VPS 本地延迟 ${lat}ms)" >&2
+}
+
+# -----------------------------------------------------------------------------
 # WARP WireGuard 注册 (依次尝试: CF 官方 API → 第三方 API → 共享账户)
 # 输出: 将 WARP 密钥写入 $SINGBOX_INSTALL_DIR/.warp_wireguard.json
 # 返回 0 表示注册成功 (含共享账户 fallback)
@@ -1088,17 +1143,19 @@ collect_kcptun_params() {
 register_warp_wireguard() {
     local warp_key_file="$SINGBOX_INSTALL_DIR/.warp_wireguard.json"
     mkdir -p "$SINGBOX_INSTALL_DIR"
+    select_warp_endpoint || return 1
     log "正在注册 WARP WireGuard 账户..."
 
     # 写入密钥文件辅助函数
-    write_warp_key() {  # $1=private_key $2=address_v6 $3=reserved_json
+    write_warp_key() {  # $1=private_key $2=address_v6 $3=reserved_json $4=peer_address $5=peer_port
         cat > "$warp_key_file" <<EOF
 {
     "private_key": "$1",
     "address_v4": "172.16.0.2/32",
     "address_v6": "$2",
     "reserved": $3,
-    "peer_address": "engage.cloudflareclient.com"
+    "peer_address": "$4",
+    "peer_port": $5
 }
 EOF
         chmod 600 "$warp_key_file"
@@ -1136,7 +1193,7 @@ except Exception:
 " 2>/dev/null)
                 [[ -n "$dec1" ]] && r1="$dec1"
             fi
-            write_warp_key "$k1" "$v6" "$r1"
+            write_warp_key "$k1" "$v6" "$r1" "$WARP_PEER_ADDR" "$WARP_PEER_PORT"
             green "✓ WARP 已通过 CF 官方 API 注册"
             return 0
         fi
@@ -1161,7 +1218,7 @@ except Exception:
             [[ -n "$dec2" ]] && r2="$dec2"
         fi
         if [[ -n "$k2" && "$k2" != "null" ]]; then
-            write_warp_key "$k2" "$v6b" "$r2"
+            write_warp_key "$k2" "$v6b" "$r2" "$WARP_PEER_ADDR" "$WARP_PEER_PORT"
             green "✓ WARP 已通过第三方 API 注册"
             return 0
         fi
@@ -1169,7 +1226,7 @@ except Exception:
 
     # ---------- 方法3: 共享账户 fallback ----------
     red "WARP 注册失败, 使用共享账户。" >&2
-    write_warp_key "YFYOAdbw1bKTHlNNi+aEjBM3BO7unuFC5rOkMRAz9XY=" "2606:4700:110:8a36:df92:102a:9602:fa18" "[78, 135, 76]"
+    write_warp_key "YFYOAdbw1bKTHlNNi+aEjBM3BO7unuFC5rOkMRAz9XY=" "2606:4700:110:8a36:df92:102a:9602:fa18" "[78, 135, 76]" "$WARP_PEER_ADDR" "$WARP_PEER_PORT"
     return 0
 }
 
@@ -1241,6 +1298,8 @@ apply_warp_wireguard_config() {
     fi
     local peer_addr=$(jq -r '.peer_address // "engage.cloudflareclient.com"' "$warp_key_file" 2>/dev/null)
     [[ -z "$peer_addr" || "$peer_addr" == "null" ]] && peer_addr="engage.cloudflareclient.com"
+    local peer_port=$(jq -r '.peer_port // 2408' "$warp_key_file" 2>/dev/null)
+    [[ -z "$peer_port" || "$peer_port" == "null" ]] && peer_port=2408
     local reserved=$(jq -r '.reserved // empty' "$warp_key_file" 2>/dev/null)
     if [[ -z "$reserved" || "$reserved" == "null" ]]; then
         yellow "警告: WARP reserved 缺失, 使用 [78,135,76]。" >&2
@@ -1250,6 +1309,7 @@ apply_warp_wireguard_config() {
     block=${block/__WARP_ADDRESS_LIST__/$addr_list}
     block=${block/__WARP_PRIVATE_KEY__/$priv_key}
     block=${block/__WARP_PEER_ADDRESS__/$peer_addr}
+    block=${block/__WARP_PEER_PORT__/$peer_port}
     block=${block/__WARP_RESERVED__/$reserved}
     echo "$block"
 }
@@ -1562,7 +1622,9 @@ sync_warp_config() {
 }
 
 # -----------------------------------------------------------------------------
-# IP优选: 重新注册 WARP 以更换出口IP (保留旧配置作为回退)
+# IP优选: 按 VPS 本机测速结果轮换端点池并重新注册, 以更换出口IP
+# 端点决定 Cloudflare 侧 NAT 出口池, 仅重复注册同一端点会反复命中同一批 IP
+# 保留旧配置作为回退
 # -----------------------------------------------------------------------------
 warp_ip_optimize() {
     local warp_key_file="$SINGBOX_INSTALL_DIR/.warp_wireguard.json"
@@ -1572,9 +1634,20 @@ warp_ip_optimize() {
     local old_ip=$(curl -s --max-time 5 --socks5-hostname 127.0.0.1:17888 http://ip-api.com/json/ 2>/dev/null | jq -r '.query // "未知"')
     echo "当前出口IP: $old_ip"
     cp "$warp_key_file" "$backup_file"
-    local route_rules
-    for i in {1..10}; do
-        yellow "正在重新注册 (第 $i 次)..."
+
+    # 从 VPS 本机对端点池测速 (ICMP), 按延迟从低到高轮换, 直到出口 IP 变化
+    local rank_file lat ip port route_rules attempt=0
+    rank_file=$(umask 077 && mktemp) || { rm -f "$backup_file"; return 1; }
+    rank_warp_endpoints > "$rank_file"
+    if [[ ! -s "$rank_file" ]]; then
+        echo "0 engage.cloudflareclient.com 2408" > "$rank_file"
+    fi
+    while read -r lat ip port; do
+        [[ -z "$ip" ]] && continue
+        attempt=$((attempt + 1))
+        [[ $attempt -gt 10 ]] && break
+        WARP_PEER_ADDR="$ip"; WARP_PEER_PORT="$port"
+        yellow "端点 $ip:$port (延迟 ${lat}ms), 第 $attempt 次注册..."
         register_warp_wireguard || { yellow "注册失败"; continue; }
         local wg_ep; wg_ep=$(apply_warp_wireguard_config) || continue
         route_rules=$SINGBOX_WARP_ROUTE_RULES
@@ -1587,17 +1660,19 @@ warp_ip_optimize() {
             [[ -n "$new_ip" ]] && break
         done
         if [[ -n "$new_ip" && "$new_ip" != "$old_ip" ]]; then
-            green "出口IP已更换: $old_ip → $new_ip"
-            rm -f "$backup_file"; sync; return 0
+            green "出口IP已更换: $old_ip → $new_ip (端点 $ip:$port)"
+            rm -f "$rank_file" "$backup_file"; sync; return 0
         fi
         if [[ "$new_ip" == "$old_ip" ]]; then
-            yellow "  出口IP未变化 ($new_ip), 继续尝试..."
+            yellow "  出口IP未变化 ($new_ip), 换下一个端点..."
         else
-            yellow "  WARP 尚未就绪, 继续尝试..."
+            yellow "  WARP 尚未就绪, 换下一个端点..."
         fi
-    done
-    red "IP优选失败: 注册均未更换出口IP。恢复原配置..."
+    done < "$rank_file"
+    rm -f "$rank_file"
+    red "IP优选失败: 端点池轮换后出口IP仍未变化。恢复原配置..."
     cp "$backup_file" "$warp_key_file"; rm -f "$backup_file"
+    WARP_PEER_ADDR=""; WARP_PEER_PORT=""
     local wg_ep; wg_ep=$(apply_warp_wireguard_config)
     route_rules=$SINGBOX_WARP_ROUTE_RULES
     apply_warp_config_to_file "$wg_ep" "$route_rules"
