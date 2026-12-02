@@ -13,7 +13,7 @@
 #   http://www.gstatic.com/generate_204                      — 连通性检测端点 (HTTP, 免 TLS 干扰)
 #   https://ip.sb / https://ipinfo.io/ip                     — 公网 IP 查询
 
-SCRIPT_VERSION="0.9.17"
+SCRIPT_VERSION="0.9.18"
 
 # 启用严格模式 (未定义变量/管道中间错误会报错)
 # 不启用 -e: 脚本为交互式, 大量 cmd1; cmd2 与 if ! cmd 模式
@@ -1634,10 +1634,15 @@ warp_ip_optimize() {
     local old_ip=$(curl -s --max-time 5 --socks5-hostname 127.0.0.1:17888 http://ip-api.com/json/ 2>/dev/null | jq -r '.query // "未知"')
     echo "当前出口IP: $old_ip"
     cp "$warp_key_file" "$backup_file"
+    local old_prefix=""
+    [[ "$old_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && old_prefix="${old_ip%.*}"
 
-    # 从 VPS 本机对端点池测速 (ICMP), 按延迟从低到高轮换, 直到出口 IP 变化
+    # 从 VPS 本机对端点池测速 (ICMP), 按延迟从低到高轮换
+    # 优先跨 /24: 同 /24 的新 IP 仅记为兜底, 继续找跨段端点
     local rank_file lat ip port route_rules attempt=0
+    local fallback_key fallback_ip="" fallback_ep=""
     rank_file=$(umask 077 && mktemp) || { rm -f "$backup_file"; return 1; }
+    fallback_key=$(umask 077 && mktemp) || { rm -f "$rank_file" "$backup_file"; return 1; }
     rank_warp_endpoints > "$rank_file"
     if [[ ! -s "$rank_file" ]]; then
         echo "0 engage.cloudflareclient.com 2408" > "$rank_file"
@@ -1660,8 +1665,15 @@ warp_ip_optimize() {
             [[ -n "$new_ip" ]] && break
         done
         if [[ -n "$new_ip" && "$new_ip" != "$old_ip" ]]; then
-            green "出口IP已更换: $old_ip → $new_ip (端点 $ip:$port)"
-            rm -f "$rank_file" "$backup_file"; sync; return 0
+            local new_prefix="${new_ip%.*}"
+            if [[ -z "$old_prefix" || "$new_prefix" != "$old_prefix" ]]; then
+                green "出口IP已更换: $old_ip → $new_ip (端点 $ip:$port, 跨 /24)"
+                rm -f "$rank_file" "$backup_file" "$fallback_key"; sync; return 0
+            fi
+            cp "$warp_key_file" "$fallback_key"
+            fallback_ip="$new_ip"; fallback_ep="$ip:$port"
+            yellow "  仅换到同 /24 ($new_ip), 已记录兜底, 继续找跨段端点..."
+            continue
         fi
         if [[ "$new_ip" == "$old_ip" ]]; then
             yellow "  出口IP未变化 ($new_ip), 换下一个端点..."
@@ -1669,7 +1681,17 @@ warp_ip_optimize() {
             yellow "  WARP 尚未就绪, 换下一个端点..."
         fi
     done < "$rank_file"
-    rm -f "$rank_file"
+    if [[ -s "$fallback_key" ]]; then
+        cp "$fallback_key" "$warp_key_file"; rm -f "$fallback_key" "$rank_file"
+        WARP_PEER_ADDR=${fallback_ep%:*}; WARP_PEER_PORT=${fallback_ep#*:}
+        local wg_ep_fb; wg_ep_fb=$(apply_warp_wireguard_config)
+        route_rules=$SINGBOX_WARP_ROUTE_RULES
+        apply_warp_config_to_file "$wg_ep_fb" "$route_rules"
+        safe_hot_reload_singbox || systemctl restart ax-singbox.service 2>/dev/null
+        yellow "未找到跨 /24 端点, 已保留同段新出口IP: $fallback_ip (端点 $fallback_ep)"
+        rm -f "$backup_file"; sync; return 0
+    fi
+    rm -f "$fallback_key" "$rank_file"
     red "IP优选失败: 端点池轮换后出口IP仍未变化。恢复原配置..."
     cp "$backup_file" "$warp_key_file"; rm -f "$backup_file"
     WARP_PEER_ADDR=""; WARP_PEER_PORT=""
