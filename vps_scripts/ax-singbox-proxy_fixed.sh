@@ -13,7 +13,7 @@
 #   http://www.gstatic.com/generate_204                      — 连通性检测端点 (HTTP, 免 TLS 干扰)
 #   https://ip.sb / https://ipinfo.io/ip                     — 公网 IP 查询
 
-SCRIPT_VERSION="0.9.18"
+SCRIPT_VERSION="0.9.19"
 
 # 启用严格模式 (未定义变量/管道中间错误会报错)
 # 不启用 -e: 脚本为交互式, 大量 cmd1; cmd2 与 if ! cmd 模式
@@ -143,7 +143,7 @@ HY2_CLIENT_INSECURE="1"                           # Hysteria2 客户端是否跳
 # =============================================================================
 # 5. Sing-box VLESS 专属配置
 # =============================================================================
-SINGBOX_REALITY_DEFAULT_SNI="www.apple.com"          # VLESS+Reality 模式默认 SNI
+SINGBOX_REALITY_DEFAULT_SNI="www.cisco.com"          # VLESS+Reality 模式默认 SNI
 SINGBOX_REALITY_DEFAULT_FLOW="xtls-rprx-vision"      # VLESS+Reality 模式默认流控 (flow)
 
 # =============================================================================
